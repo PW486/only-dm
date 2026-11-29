@@ -877,9 +877,13 @@ impl TitlebarDragView {
 }
 
 #[cfg(target_os = "macos")]
-const TITLEBAR_DRAG_VIEW_WIDTH: f64 = 353.0;
+const TITLEBAR_DRAG_VIEW_COMPACT_WIDTH: f64 = 105.0;
 #[cfg(target_os = "macos")]
-const TITLEBAR_DRAG_VIEW_COMPACT_WIDTH: f64 = 72.0;
+const TITLEBAR_DRAG_VIEW_RAIL_RATIO: f64 = 0.33;
+#[cfg(target_os = "macos")]
+const TITLEBAR_DRAG_VIEW_RAIL_MIN_WIDTH: f64 = 320.0;
+#[cfg(target_os = "macos")]
+const TITLEBAR_DRAG_VIEW_RAIL_MAX_WIDTH: f64 = 400.0;
 #[cfg(target_os = "macos")]
 const TITLEBAR_DRAG_VIEW_HEIGHT: f64 = 54.0;
 #[cfg(target_os = "macos")]
@@ -887,7 +891,7 @@ const TITLEBAR_DRAG_VIEW_COMPACT_BREAKPOINT: f64 = 900.0;
 
 /// Keeps the native drag handle over the top strip. It is hidden in fullscreen
 /// and outside the DM routes where a page control may occupy the same corner;
-/// compact DM layouts use a narrower handle over the icon rail.
+/// chat and Requests pages use a handle sized to Instagram's left rail.
 #[cfg(target_os = "macos")]
 fn sync_titlebar_drag_view(window: &tauri::WebviewWindow) {
     use objc2::ClassType;
@@ -914,25 +918,33 @@ fn sync_titlebar_drag_view(window: &tauri::WebviewWindow) {
         .ok()
         .zip(window.scale_factor().ok())
         .map(|(size, scale)| size.width as f64 / scale)
-        .unwrap_or(f64::INFINITY);
+        .unwrap_or_else(|| content.bounds().size.width);
     let path = window
         .url()
         .map(|url| url.path().to_string())
         .unwrap_or_default();
     let is_dm = path == "/direct" || path.starts_with("/direct/");
     let is_inbox = path == "/direct/inbox" || path == "/direct/inbox/";
+    let is_requests = path == "/direct/requests" || path.starts_with("/direct/requests/");
     let compact = logical_width < TITLEBAR_DRAG_VIEW_COMPACT_BREAKPOINT;
     let hidden = window.is_fullscreen().unwrap_or(false) || !is_dm;
 
     // The inbox has no chat header, so the whole top strip can be a native
-    // drag handle. Chat and Requests pages keep it over the rail only; the
-    // compact layout has a narrow icon rail, so use a smaller handle there.
+    // drag handle. Chat and Requests pages keep it over the rail only. Chat
+    // threads use a fixed 105pt icon rail while compact; the Requests list and
+    // expanded chat rail are 33% of the window width, clamped between 320 and
+    // 400pt.
     let view_width = if is_inbox {
         content.bounds().size.width
-    } else if compact {
+    } else if compact && !is_requests {
         TITLEBAR_DRAG_VIEW_COMPACT_WIDTH
     } else {
-        TITLEBAR_DRAG_VIEW_WIDTH
+        (logical_width * TITLEBAR_DRAG_VIEW_RAIL_RATIO)
+            .round()
+            .clamp(
+                TITLEBAR_DRAG_VIEW_RAIL_MIN_WIDTH,
+                TITLEBAR_DRAG_VIEW_RAIL_MAX_WIDTH,
+            )
     };
 
     let subviews = content.subviews();

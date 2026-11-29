@@ -1212,8 +1212,9 @@ fn show_windowless_dialog(
     kind: MessageDialogKind,
     buttons: DialogButtons,
 ) -> Option<bool> {
-    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication};
-    use objc2_foundation::NSString;
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSImage};
+    use objc2_foundation::{NSData, NSString};
 
     let title = title.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1236,6 +1237,17 @@ fn show_windowless_dialog(
             MessageDialogKind::Error => NSAlertStyle::Critical,
             _ => NSAlertStyle::Informational,
         });
+
+        // An unbundled development binary has no application icon, so AppKit
+        // falls back to the folder icon. Use the bundled icon explicitly so the
+        // dialog looks the same in `tauri dev` and in the installed app.
+        if let Some(icon) = NSImage::initWithData(
+            NSImage::alloc(),
+            &NSData::with_bytes(include_bytes!("../icons/icon.png")),
+        ) {
+            unsafe { alert.setIcon(Some(&icon)) };
+        }
+
         alert.addButtonWithTitle(&NSString::from_str(buttons.ok));
         if let Some(cancel) = buttons.cancel {
             alert.addButtonWithTitle(&NSString::from_str(cancel));

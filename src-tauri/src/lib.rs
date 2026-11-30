@@ -1152,10 +1152,8 @@ impl DialogButtons {
     };
 }
 
-/// Builds a native message dialog. Attaching the main window makes macOS draw a
-/// modern NSAlert sheet with the app icon; without a parent the dialog plugin
-/// falls back to the legacy CFUserNotification alert, so `show_dialog` handles
-/// that case with AppKit directly.
+/// Builds the dialog plugin's message dialog, used as a fallback when the
+/// AppKit alert cannot be dispatched to the main thread.
 fn message_dialog<R: Runtime>(
     app: &AppHandle<R>,
     message: impl Into<String>,
@@ -1168,8 +1166,22 @@ fn message_dialog<R: Runtime>(
     }
 }
 
-/// Shows a message dialog, using a standalone AppKit alert when there is no main
-/// window to attach a sheet to.
+/// Loads the bundled application icon, which AppKit can use for dialogs even
+/// when the binary runs outside a `.app` bundle.
+#[cfg(target_os = "macos")]
+fn app_icon_image() -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
+    use objc2::AnyThread;
+    use objc2_app_kit::NSImage;
+    use objc2_foundation::NSData;
+
+    NSImage::initWithData(
+        NSImage::alloc(),
+        &NSData::with_bytes(include_bytes!("../icons/icon.png")),
+    )
+}
+
+/// Shows a message dialog, using an AppKit alert so the bundled app icon is
+/// shown consistently with or without a main window.
 fn show_dialog(
     app: &AppHandle,
     message: impl Into<String>,
@@ -1180,11 +1192,8 @@ fn show_dialog(
     let message = message.into();
 
     #[cfg(target_os = "macos")]
-    if app.get_webview_window("main").is_none() {
-        if let Some(confirmed) = show_windowless_dialog(app, message.clone(), title, kind, buttons)
-        {
-            return confirmed;
-        }
+    if let Some(confirmed) = show_native_dialog(app, message.clone(), title, kind, buttons) {
+        return confirmed;
     }
 
     let dialog = message_dialog(app, message, title).kind(kind);
@@ -1201,22 +1210,26 @@ fn show_dialog(
     }
 }
 
-/// Shows the modern NSAlert the dialog plugin creates for a parented dialog, but
-/// without a window to attach a sheet to. Returns `None` when the alert could not
-/// be dispatched to the main thread, so the caller can fall back to the plugin.
+/// Shows an AppKit alert with the bundled app icon. It is attached as a sheet
+/// when the main window exists and shown standalone otherwise. Returns `None`
+/// when the alert could not be dispatched to the main thread, so the caller can
+/// fall back to the dialog plugin.
 #[cfg(target_os = "macos")]
-fn show_windowless_dialog(
+fn show_native_dialog(
     app: &AppHandle,
     message: String,
     title: &str,
     kind: MessageDialogKind,
     buttons: DialogButtons,
 ) -> Option<bool> {
-    use objc2::AnyThread;
-    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSImage};
-    use objc2_foundation::{NSData, NSString};
+    use block2::StackBlock;
+    use objc2_app_kit::{
+        NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSModalResponse, NSWindow,
+    };
+    use objc2_foundation::NSString;
 
     let title = title.to_string();
+    let app_handle = app.clone();
     let (tx, rx) = std::sync::mpsc::channel();
 
     let dispatched = app.run_on_main_thread(move || {
@@ -1239,12 +1252,8 @@ fn show_windowless_dialog(
         });
 
         // An unbundled development binary has no application icon, so AppKit
-        // falls back to the folder icon. Use the bundled icon explicitly so the
-        // dialog looks the same in `tauri dev` and in the installed app.
-        if let Some(icon) = NSImage::initWithData(
-            NSImage::alloc(),
-            &NSData::with_bytes(include_bytes!("../icons/icon.png")),
-        ) {
+        // would otherwise fall back to the folder placeholder.
+        if let Some(icon) = app_icon_image() {
             unsafe { alert.setIcon(Some(&icon)) };
         }
 
@@ -1253,8 +1262,27 @@ fn show_windowless_dialog(
             alert.addButtonWithTitle(&NSString::from_str(cancel));
         }
 
-        let confirmed = alert.runModal() == NSAlertFirstButtonReturn;
-        let _ = tx.send(Some(confirmed || buttons.cancel.is_none()));
+        let parent = app_handle
+            .get_webview_window("main")
+            .and_then(|window| window.ns_window().ok());
+
+        if let Some(parent) = parent {
+            let parent = unsafe { &*(parent.cast::<NSWindow>()) };
+            let completion = StackBlock::new(move |response: NSModalResponse| {
+                NSApplication::sharedApplication(mtm).stopModalWithCode(response);
+            });
+
+            // Match the dialog plugin's presentation: show an attached sheet and
+            // run a modal loop until the completion handler stops it.
+            alert.beginSheetModalForWindow_completionHandler(parent, Some(&completion));
+            let response = alert.runModal();
+            let confirmed = response == NSAlertFirstButtonReturn || buttons.cancel.is_none();
+            let _ = tx.send(Some(confirmed));
+        } else {
+            let response = alert.runModal();
+            let confirmed = response == NSAlertFirstButtonReturn || buttons.cancel.is_none();
+            let _ = tx.send(Some(confirmed));
+        }
     });
 
     dispatched.ok()?;

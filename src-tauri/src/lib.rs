@@ -1139,9 +1139,21 @@ fn set_logout_menu_enabled<R: Runtime>(app: &AppHandle<R>, enabled: bool) {
     }
 }
 
-/// Builds a native message dialog. Attaching the main window makes macOS draw a
-/// modern NSAlert sheet with the app icon; without a parent the dialog falls back
-/// to the legacy CFUserNotification alert and its dated "!" bubble icon.
+#[derive(Clone, Copy)]
+struct DialogButtons {
+    ok: &'static str,
+    cancel: Option<&'static str>,
+}
+
+impl DialogButtons {
+    const OK: Self = Self {
+        ok: "OK",
+        cancel: None,
+    };
+}
+
+/// Builds the dialog plugin's message dialog, used as a fallback when the
+/// AppKit alert cannot be dispatched to the main thread.
 fn message_dialog<R: Runtime>(
     app: &AppHandle<R>,
     message: impl Into<String>,
@@ -1154,15 +1166,137 @@ fn message_dialog<R: Runtime>(
     }
 }
 
+/// Loads the bundled application icon, which AppKit can use for dialogs even
+/// when the binary runs outside a `.app` bundle.
+#[cfg(target_os = "macos")]
+fn app_icon_image() -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
+    use objc2::AnyThread;
+    use objc2_app_kit::NSImage;
+    use objc2_foundation::NSData;
+
+    NSImage::initWithData(
+        NSImage::alloc(),
+        &NSData::with_bytes(include_bytes!("../icons/icon.png")),
+    )
+}
+
+/// Shows a message dialog, using an AppKit alert so the bundled app icon is
+/// shown consistently with or without a main window.
+fn show_dialog(
+    app: &AppHandle,
+    message: impl Into<String>,
+    title: &str,
+    kind: MessageDialogKind,
+    buttons: DialogButtons,
+) -> bool {
+    let message = message.into();
+
+    #[cfg(target_os = "macos")]
+    if let Some(confirmed) = show_native_dialog(app, message.clone(), title, kind, buttons) {
+        return confirmed;
+    }
+
+    let dialog = message_dialog(app, message, title).kind(kind);
+    match buttons.cancel {
+        Some(cancel) => dialog
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                buttons.ok.to_string(),
+                cancel.to_string(),
+            ))
+            .blocking_show(),
+        None => dialog
+            .buttons(MessageDialogButtons::OkCustom(buttons.ok.to_string()))
+            .blocking_show(),
+    }
+}
+
+/// Shows an AppKit alert with the bundled app icon. It is attached as a sheet
+/// when the main window exists and shown standalone otherwise. Returns `None`
+/// when the alert could not be dispatched to the main thread, so the caller can
+/// fall back to the dialog plugin.
+#[cfg(target_os = "macos")]
+fn show_native_dialog(
+    app: &AppHandle,
+    message: String,
+    title: &str,
+    kind: MessageDialogKind,
+    buttons: DialogButtons,
+) -> Option<bool> {
+    use block2::StackBlock;
+    use objc2_app_kit::{
+        NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSModalResponse, NSWindow,
+    };
+    use objc2_foundation::NSString;
+
+    let title = title.to_string();
+    let app_handle = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    let dispatched = app.run_on_main_thread(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            let _ = tx.send(None);
+            return;
+        };
+
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&title));
+        alert.setInformativeText(&NSString::from_str(&message));
+        alert.setAlertStyle(match kind {
+            MessageDialogKind::Info => NSAlertStyle::Informational,
+            MessageDialogKind::Warning => NSAlertStyle::Warning,
+            MessageDialogKind::Error => NSAlertStyle::Critical,
+            _ => NSAlertStyle::Informational,
+        });
+
+        // An unbundled development binary has no application icon, so AppKit
+        // would otherwise fall back to the folder placeholder.
+        if let Some(icon) = app_icon_image() {
+            unsafe { alert.setIcon(Some(&icon)) };
+        }
+
+        alert.addButtonWithTitle(&NSString::from_str(buttons.ok));
+        if let Some(cancel) = buttons.cancel {
+            alert.addButtonWithTitle(&NSString::from_str(cancel));
+        }
+
+        let parent = app_handle
+            .get_webview_window("main")
+            .and_then(|window| window.ns_window().ok());
+
+        if let Some(parent) = parent {
+            let parent = unsafe { &*(parent.cast::<NSWindow>()) };
+            let completion = StackBlock::new(move |response: NSModalResponse| {
+                NSApplication::sharedApplication(mtm).stopModalWithCode(response);
+            });
+
+            // Match the dialog plugin's presentation: show an attached sheet and
+            // run a modal loop until the completion handler stops it.
+            alert.beginSheetModalForWindow_completionHandler(parent, Some(&completion));
+            let response = alert.runModal();
+            let confirmed = response == NSAlertFirstButtonReturn || buttons.cancel.is_none();
+            let _ = tx.send(Some(confirmed));
+        } else {
+            let response = alert.runModal();
+            let confirmed = response == NSAlertFirstButtonReturn || buttons.cancel.is_none();
+            let _ = tx.send(Some(confirmed));
+        }
+    });
+
+    dispatched.ok()?;
+    rx.recv().ok().flatten()
+}
+
 fn show_update_error(app: &AppHandle, err: &impl std::fmt::Display) {
-    message_dialog(
+    show_dialog(
         app,
         format!("Could not update OnlyDM.\n\n{err}"),
         "Update Error",
-    )
-    .kind(MessageDialogKind::Error)
-    .buttons(MessageDialogButtons::Ok)
-    .blocking_show();
+        MessageDialogKind::Error,
+        DialogButtons::OK,
+    );
 }
 
 /// Spawns an update check off the main thread. `interactive` controls whether
@@ -1205,13 +1339,16 @@ async fn check_for_updates(app: AppHandle, interactive: bool) {
                 message.push_str(&summary);
             }
 
-            let should_update = message_dialog(&app, message, "Update Available")
-                .kind(MessageDialogKind::Info)
-                .buttons(MessageDialogButtons::OkCancelCustom(
-                    "Update Now".to_string(),
-                    "Later".to_string(),
-                ))
-                .blocking_show();
+            let should_update = show_dialog(
+                &app,
+                message,
+                "Update Available",
+                MessageDialogKind::Info,
+                DialogButtons {
+                    ok: "Update Now",
+                    cancel: Some("Later"),
+                },
+            );
 
             if !should_update {
                 return;
@@ -1219,29 +1356,30 @@ async fn check_for_updates(app: AppHandle, interactive: bool) {
 
             match update.download_and_install(|_, _| {}, || {}).await {
                 Ok(()) => {
-                    message_dialog(
+                    show_dialog(
                         &app,
                         "The update was installed successfully. OnlyDM will now restart.",
                         "Update Installed",
-                    )
-                    .kind(MessageDialogKind::Info)
-                    .buttons(MessageDialogButtons::OkCustom("Restart".to_string()))
-                    .blocking_show();
-                    app.restart();
+                        MessageDialogKind::Info,
+                        DialogButtons {
+                            ok: "Restart",
+                            cancel: None,
+                        },
+                    );
+                    restart_app(&app);
                 }
                 Err(err) => show_update_error(&app, &err),
             }
         }
         Ok(None) => {
             if interactive {
-                message_dialog(
+                show_dialog(
                     &app,
                     format!("OnlyDM {APP_VERSION} is up to date."),
                     "No Updates Available",
-                )
-                .kind(MessageDialogKind::Info)
-                .buttons(MessageDialogButtons::Ok)
-                .blocking_show();
+                    MessageDialogKind::Info,
+                    DialogButtons::OK,
+                );
             }
         }
         Err(err) => {
@@ -1252,6 +1390,55 @@ async fn check_for_updates(app: AppHandle, interactive: bool) {
             }
         }
     }
+}
+
+/// Restarts into the freshly installed version. Tauri's macOS restart runs
+/// `open -n` while this process is still alive, which makes the Dock put the new
+/// instance on a second, unpinned tile (tauri-apps/tauri#16449). Waiting for this
+/// process to exit first keeps the user's pinned tile.
+fn restart_app(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = app_bundle_path() {
+        if open_bundle_after_exit(&bundle).is_ok() {
+            app.exit(0);
+            return;
+        }
+    }
+
+    app.restart();
+}
+
+/// The `.app` bundle this process runs from, which development builds do not have.
+#[cfg(target_os = "macos")]
+fn app_bundle_path() -> Option<std::path::PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    // `OnlyDM.app/Contents/MacOS/only-dm`
+    let bundle = executable.parent()?.parent()?.parent()?;
+    (bundle.extension()? == "app").then_some(bundle.to_path_buf())
+}
+
+/// Opens `bundle` once this process has exited. `open` alone would activate the
+/// instance that is still shutting down, so a detached helper waits for the PID
+/// (at most ten seconds) before handing the launch to LaunchServices.
+#[cfg(target_os = "macos")]
+fn open_bundle_after_exit(bundle: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const SCRIPT: &str = r#"i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; exec /usr/bin/open -n "$2""#;
+
+    Command::new("/bin/sh")
+        .args(["-c", SCRIPT, "sh"])
+        .arg(std::process::id().to_string())
+        .arg(bundle)
+        // Detach, so the helper is not killed with this process or left writing
+        // to its stdio.
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
 }
 
 /// Builds the application menu bar with "OnlyDM" as the explicit display name

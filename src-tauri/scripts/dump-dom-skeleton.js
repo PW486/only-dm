@@ -32,7 +32,7 @@
     "display:flex",
     "flex-direction:column",
     "gap:12px",
-    "padding:24px",
+    "padding:40px 24px 24px",
     "box-sizing:border-box",
     "background:rgba(9,9,11,0.98)",
     "color:#f5f5f7",

@@ -49,6 +49,7 @@
   const NOTES_TRAY_ATTR = "data-ig-dm-notes-tray";
   const REPLACED_BACK_ATTR = "data-ig-dm-replaced-back";
   const DOCUMENT_SCROLL_LOCK_ATTR = "data-ig-dm-scroll-locked";
+  const STANDALONE_LOGO_ATTR = "data-ig-dm-standalone-logo";
 
   // Localized labels for the "Your note" bubble that sits at the start of the
   // Notes tray in the DM inbox. Instagram generates obfuscated class names on
@@ -747,6 +748,14 @@
     main[role="main"] div[role="navigation"] > div:first-child {
       padding-top: 20px !important;
       box-sizing: border-box !important;
+    }
+
+    /* Standalone Instagram pages (story viewer, posts, reels) keep their own
+       top-left wordmark. In this overlay-titlebar window it sits underneath
+       the traffic lights, so move the marked logo link down a little. */
+    [${STANDALONE_LOGO_ATTR}="true"] {
+      position: relative !important;
+      top: 20px !important;
     }
 
     /* ==========================================================================
@@ -2130,6 +2139,11 @@
    * Eliminates the global navigation sidebar/bottom-bar and any left/bottom blank space.
    */
   function hideGlobalNavigationAndEliminateBlankSpace() {
+    // This cleanup assumes the DM shell. Standalone routes (e.g. the story
+    // viewer) can match the same "global nav" selectors inside their own
+    // chrome, and hiding that branch would blank the whole page.
+    if (!window.location.pathname.startsWith("/direct")) return;
+
     const mainEl = document.querySelector('main[role="main"]');
     if (!mainEl) return;
 
@@ -2573,13 +2587,106 @@
     event.preventDefault();
   }
 
+  /**
+   * On standalone Instagram pages the top-left wordmark is part of the page
+   * chrome. Mark that link so the CSS can nudge it clear of the overlay
+   * titlebar's traffic lights. Only the logo near the viewport's top-left is
+   * tagged, so wordmarks inside login cards or dialogs stay put.
+   */
+  function tagStandaloneLogo() {
+    if (window.location.pathname.startsWith("/direct")) return;
+
+    const links = document.querySelectorAll("a[href]");
+    for (let i = 0; i < links.length; i++) {
+      const link = links[i];
+      const rect = link.getBoundingClientRect();
+      if (rect.width < 60 || rect.height < 20) continue;
+      if (rect.width > 320 || rect.height > 80) continue;
+      if (rect.top > 120 || rect.left > 320) continue;
+      if (!link.querySelector("svg, img")) continue;
+
+      link.setAttribute(STANDALONE_LOGO_ATTR, "true");
+    }
+  }
+
+  /**
+   * Standalone routes (feed, posts, reels) render the global icon rail inside
+   * the page, usually inside a narrow fixed/absolute overlay. Hide just that
+   * rail; the DM branch cleanup below would climb into the page content and
+   * blank the story viewer.
+   */
+  function hideStandaloneGlobalNavigation() {
+    if (window.location.pathname.startsWith("/direct")) return;
+
+    const mainEl = document.querySelector('main[role="main"]');
+    const candidates = document.querySelectorAll(GLOBAL_NAV_SELECTORS);
+
+    for (let i = 0; i < candidates.length; i++) {
+      let node = candidates[i];
+      while (node && node !== document.body && node !== document.documentElement) {
+        if (node === mainEl) break;
+
+        const style = window.getComputedStyle(node);
+        const rect = node.getBoundingClientRect();
+        if (
+          (style.position === "fixed" || style.position === "absolute") &&
+          rect.width > 0 &&
+          rect.width <= 160 &&
+          rect.height >= 200
+        ) {
+          node.setAttribute("data-ig-dm-hidden-nav", "true");
+          break;
+        }
+        node = node.parentElement;
+      }
+    }
+  }
+
+  /**
+   * Removes DM-only markers when the app leaves the DM shell. Instagram reuses
+   * parts of the page wrapper across SPA routes, so a marker that hid the global
+   * sidebar on `/direct/*` would otherwise blank the standalone story viewer.
+   */
+  function clearDmRouteMarkers() {
+    const hiddenNav = document.querySelectorAll('[data-ig-dm-hidden-nav="true"]');
+    for (let i = 0; i < hiddenNav.length; i++) {
+      hiddenNav[i].removeAttribute("data-ig-dm-hidden-nav");
+    }
+    const hiddenFeatures = document.querySelectorAll('[data-ig-dm-hidden-feature="true"]');
+    for (let i = 0; i < hiddenFeatures.length; i++) {
+      hiddenFeatures[i].removeAttribute("data-ig-dm-hidden-feature");
+    }
+  }
+
+  let routeWasDm = null;
+
   function applyOptimizations() {
     if (window.location.pathname === "/") {
       window.location.replace("https://www.instagram.com/direct/inbox/");
       return;
     }
+
+    const isDmRoute = window.location.pathname.startsWith("/direct");
+
+    // Clear markers left on shared wrappers only when the route family changes.
+    // Clearing on every non-DM pass would immediately undo the standalone
+    // global-navigation hide below.
+    if (routeWasDm !== isDmRoute) {
+      clearDmRouteMarkers();
+      routeWasDm = isDmRoute;
+    }
+
     syncDocumentScrollLock();
     injectStyles();
+
+    // Shared media popups and the standalone story viewer are normal Instagram
+    // pages. Leave their layout untouched; only hide the global icon rail.
+    if (!isDmRoute) {
+      tagStandaloneLogo();
+      hideStandaloneGlobalNavigation();
+      return;
+    }
+
     hideCallAndVoiceButtons();
     hideNotesTray();
     // Hide the global nav before measuring positions, so the Requests header
@@ -2596,14 +2703,7 @@
   applyOptimizations();
   window.addEventListener("DOMContentLoaded", applyOptimizations, { once: true });
   window.addEventListener("resize", () => {
-    syncDocumentScrollLock();
-    hideCallAndVoiceButtons();
-    hideNotesTray();
-    hideGlobalNavigationAndEliminateBlankSpace();
-    ensureLogoutButton();
-    ensureRequestsBackButton();
-    lockDmAccountSwitcher();
-    enhanceDmConversationList();
+    applyOptimizations();
   });
 
   // Safety net for programmatic/document scrolling that bypasses the CSS lock.
